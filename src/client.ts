@@ -426,8 +426,42 @@ export class OneUID {
     };
   }
 
+  private allowedIssuers(): Set<string> {
+    if (this.config.issuer) {
+      return new Set([this.config.issuer.replace(/\/$/, '')]);
+    }
+    const base = this.discoveryBaseURL.replace(/\/$/, '');
+    const set = new Set<string>([base]);
+    if (base === 'https://api.uid.one') {
+      set.add(DEFAULT_ISSUER_URL);
+    }
+    return set;
+  }
+
+  private pinEndpoint(url: unknown, fallback: string, origins: Set<string>, label: string): string {
+    if (url === undefined || url === null || url === '') {
+      return fallback;
+    }
+    if (typeof url !== 'string' || !url.trim()) {
+      throw new AuthError('invalid_discovery_document', `OIDC discovery ${label} must be a valid URL string.`);
+    }
+    const parsed = assertSafeUrl(url, `discovery ${label}`);
+    if (parsed.username || parsed.password) {
+      throw new AuthError('untrusted_discovery_endpoint', `OIDC discovery ${label} must not embed credentials.`);
+    }
+    if (!origins.has(parsed.origin)) {
+      throw new AuthError(
+        'untrusted_discovery_endpoint',
+        `OIDC discovery ${label} origin (${parsed.origin}) does not match the pinned issuer.`
+      );
+    }
+    return parsed.toString();
+  }
+
   /**
    * Fetches and caches OIDC discovery metadata from `/.well-known/openid-configuration`.
+   * Enforces strict RFC 8414 issuer pinning and same-origin endpoint pinning; fails closed
+   * on mismatched issuers or cross-origin endpoints.
    */
   async discover(forceRefresh: boolean = false): Promise<OIDCDiscoveryDocument> {
     if (this.cachedDiscovery && !forceRefresh) {
@@ -449,31 +483,60 @@ export class OneUID {
           return fallback;
         }
         const doc = (await res.json()) as Partial<OIDCDiscoveryDocument>;
-        const safeEndpoint = (url: unknown, def: string) => {
-          if (typeof url === 'string' && url.trim()) {
-            return assertSafeUrl(url, 'discovery endpoint').toString();
-          }
-          return def;
-        };
+        if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+          throw new AuthError('invalid_discovery_document', 'OIDC discovery response must be a JSON object.');
+        }
+
+        if (typeof doc.issuer !== 'string' || !doc.issuer.trim()) {
+          throw new AuthError('invalid_discovery_issuer', 'OIDC discovery document is missing a valid issuer.');
+        }
+        const parsedIss = assertSafeUrl(doc.issuer, 'discovery issuer');
+        if (parsedIss.username || parsedIss.password) {
+          throw new AuthError('invalid_discovery_issuer', 'OIDC discovery issuer must not embed credentials.');
+        }
+        const issuer = parsedIss.toString().replace(/\/$/, '');
+        if (!this.allowedIssuers().has(issuer)) {
+          throw new AuthError(
+            'invalid_discovery_issuer',
+            `OIDC discovery issuer (${issuer}) does not match the configured issuer.`
+          );
+        }
+
+        const origins = new Set<string>([parsedIss.origin, new URL(this.discoveryBaseURL).origin]);
+        const jwksFromDoc = this.pinEndpoint(doc.jwks_uri, fallback.jwks_uri, origins, 'jwks_uri');
 
         const resolved: OIDCDiscoveryDocument = {
-          issuer: this.config.issuer
-            ? this.config.issuer.replace(/\/$/, '')
-            : typeof doc.issuer === 'string' && doc.issuer.trim()
-              ? assertSafeUrl(doc.issuer, 'discovery issuer').toString().replace(/\/$/, '')
-              : fallback.issuer,
-          authorization_endpoint: safeEndpoint(doc.authorization_endpoint, fallback.authorization_endpoint),
-          token_endpoint: safeEndpoint(doc.token_endpoint, fallback.token_endpoint),
-          jwks_uri: this.config.jwksUri || safeEndpoint(doc.jwks_uri, fallback.jwks_uri),
-          revocation_endpoint: safeEndpoint(doc.revocation_endpoint, fallback.revocation_endpoint || `${this.discoveryBaseURL}/oauth/revoke`),
-          userinfo_endpoint: safeEndpoint(doc.userinfo_endpoint, fallback.userinfo_endpoint || `${this.discoveryBaseURL}/oauth/userinfo`),
+          issuer,
+          authorization_endpoint: this.pinEndpoint(
+            doc.authorization_endpoint,
+            fallback.authorization_endpoint,
+            origins,
+            'authorization_endpoint'
+          ),
+          token_endpoint: this.pinEndpoint(doc.token_endpoint, fallback.token_endpoint, origins, 'token_endpoint'),
+          jwks_uri: this.config.jwksUri || jwksFromDoc,
+          revocation_endpoint: this.pinEndpoint(
+            doc.revocation_endpoint,
+            fallback.revocation_endpoint || `${issuer}/oauth/revoke`,
+            origins,
+            'revocation_endpoint'
+          ),
+          userinfo_endpoint: this.pinEndpoint(
+            doc.userinfo_endpoint,
+            fallback.userinfo_endpoint || `${issuer}/oauth/userinfo`,
+            origins,
+            'userinfo_endpoint'
+          ),
           code_challenge_methods_supported: Array.isArray(doc.code_challenge_methods_supported)
             ? doc.code_challenge_methods_supported
             : fallback.code_challenge_methods_supported,
         };
         this.cachedDiscovery = resolved;
         return resolved;
-      } catch {
+      } catch (err) {
+        if (err instanceof AuthError) {
+          throw err;
+        }
         this.cachedDiscovery = fallback;
         return fallback;
       }
@@ -1025,7 +1088,7 @@ export class OneUID {
     }
 
     const data: TokenResponse = await response.json();
-    await this.persistTokens(data, { flow: 'oidc' });
+    await this.persistTokens(data, { flow: 'oidc', fallbackRefresh: refreshToken });
     return data;
   }
 
@@ -1196,10 +1259,12 @@ export class OneUID {
   /**
    * Verifies JWT signatures & claims (iss, aud, exp, nbf, nonce, asymmetric alg) against JWKS
    * before persisting tokens to the configured StorageAdapter.
+   * Explicitly removes stale refresh_token and id_token entries whenever omitted from the
+   * new token payload to prevent cross-account token retention on shared devices.
    */
   public async persistTokens(
     data: TokenResponse,
-    options: { flow?: 'oidc' | 'first_party'; expectedNonce?: string } = {}
+    options: { flow?: 'oidc' | 'first_party'; expectedNonce?: string; fallbackRefresh?: string } = {}
   ): Promise<void> {
     if (!isTokenResponseObject(data)) {
       throw new AuthError('invalid_token_response', 'Token response is missing a valid access_token.');
@@ -1211,12 +1276,17 @@ export class OneUID {
     let verifiedAccessExp: number | undefined;
     let verifiedIdExp: number | undefined;
 
-    if (options.expectedNonce && !data.id_token) {
+    const idToken = typeof data.id_token === 'string' && data.id_token.trim() ? data.id_token : null;
+    const refresh =
+      (typeof data.refresh_token === 'string' && data.refresh_token.trim() ? data.refresh_token : null) ||
+      (typeof options.fallbackRefresh === 'string' && options.fallbackRefresh.trim() ? options.fallbackRefresh : null);
+
+    if (options.expectedNonce && !idToken) {
       throw new AuthError('missing_id_token', 'ID token is required to verify authorization nonce.');
     }
 
-    if (data.id_token) {
-      const idClaims = await verifyJwt(data.id_token, this.jwksCache, {
+    if (idToken) {
+      const idClaims = await verifyJwt(idToken, this.jwksCache, {
         jwksUri: discovery.jwks_uri,
         expectedIssuers,
         expectedAudience: this.config.clientId,
@@ -1248,11 +1318,15 @@ export class OneUID {
 
     await this.storage.setItem(this.TOKEN_KEY, data.access_token);
     await this.storage.setItem(this.EXPIRES_AT_KEY, String(expiresAt));
-    if (data.refresh_token) {
-      await this.storage.setItem(this.REFRESH_KEY, data.refresh_token);
+    if (refresh) {
+      await this.storage.setItem(this.REFRESH_KEY, refresh);
+    } else {
+      await this.storage.removeItem(this.REFRESH_KEY);
     }
-    if (data.id_token) {
-      await this.storage.setItem(this.ID_TOKEN_KEY, data.id_token);
+    if (idToken) {
+      await this.storage.setItem(this.ID_TOKEN_KEY, idToken);
+    } else {
+      await this.storage.removeItem(this.ID_TOKEN_KEY);
     }
   }
 

@@ -2,14 +2,14 @@
 
 > **Repository**: `oneuid/auth-js` (`@oneuid-auth-js/core` Headless TypeScript Authentication & Passkey SDK)
 > **Ecosystem**: OneUID
-> **Current version**: `v0.1.31` (2026-11-21)
+> **Current version**: `v0.1.32` (2026-12-22)
 > **Release policy**: Updated automatically via `python3 /home/s/Projects/getding.io/scripts/release.py` and verified by `gate.py` before every release push.
 
 ## Feature inventory
 
 | Module | Surface | Core capabilities |
 | :--- | :--- | :--- |
-| **Passkeys & OIDC** | `src/` | Headless WebAuthn FIDO2 biometric registration & login, OIDC discovery (`issuer` / `apiURL` / `baseURL`), PKCE `S256` `startAuthorization` + `handleRedirectCallback`, JWKS signature & claims verification, concise LEXICON SDK method aliases |
+| **Passkeys & OIDC** | `src/` | Headless WebAuthn FIDO2 biometric registration & login, pinned OIDC discovery (`issuer` / `apiURL` / `baseURL` with RFC 8414 issuer & same-origin endpoint pinning), PKCE `S256` `startAuthorization` + `handleRedirectCallback`, JWKS signature & claims verification, stale token cleanup in `persistTokens`, concise LEXICON SDK method aliases |
 | **Challenges & Sessions** | `src/` | Cross-device QR and extension challenge metadata inspection (`get`), `matchNumber` approval confirmation, terminal status handling, timeout/AbortSignal polling, active session listing (`session.list()`), session revocation (`revokeSession`/`revoke`), and fail-closed `deleteAccount`/`exportData` stubs |
 | **Errors & i18n** | `src/` | Typed `AuthError` (`code`, `status`, `safeMessage`) across all SDK modules, sensitive JWT/secret redaction, and 14-locale `getAuthErrorMessage` recovery copy |
 | **Button** | `src/` | Cryptographic Minimal `renderButton` widget (`dark` / `light` / `brand`) with `#2563EB` / `#FFFFFF` shield mark, 14-locale + Arabic RTL translations across `uid`/`google`/`facebook`/`apple`, 44px minimum hit targets, PKCE `S256` authorize redirect, and inline loading/error states |
@@ -17,6 +17,12 @@
 | **Adapters** | `src/` | `clientId`-namespaced storage defaulting to `MemoryStorageAdapter` with exported `LocalStorageAdapter` (XSS warning) and custom `StorageAdapter` interfaces |
 
 ## Release log
+
+### Version 0.1.32 - 2026-12-22
+
+- **[SECURITY]** Hardened `OneUID.persistTokens()` to explicitly remove stale `refresh_token` and `id_token` entries from storage whenever omitted or empty in the new `TokenResponse`, eliminating cross-account token retention on shared devices while safely preserving the active refresh token for non-rotating OAuth2 servers in `refreshToken()`.
+- **[SECURITY]** Hardened `OneUID.discover()` with strict RFC 8414 issuer pinning and same-origin endpoint pinning across `authorization_endpoint`, `token_endpoint`, `jwks_uri`, `revocation_endpoint`, and `userinfo_endpoint`, failing closed (`AuthError`) on missing/mismatched issuers, cross-origin URLs, or embedded credentials without caching untrusted metadata.
+- **[ADDED]** Added regression test suites in `tests/auth-sdk.test.mjs` covering stale `refresh_token`/`id_token` cleanup and OIDC discovery issuer/endpoint pinning.
 
 ### Version 0.1.31 - 2026-11-21
 

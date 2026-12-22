@@ -883,7 +883,7 @@ test('Issue #10: renderButton uses OIDC PKCE authorize flow (not /login/), enfor
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
         JSON.stringify({
-          issuer: 'https://auth.uid.one',
+          issuer: mock.baseURL,
           authorization_endpoint: `${mock.baseURL}/oauth/authorize`,
           token_endpoint: `${mock.baseURL}/oauth/token`,
           jwks_uri: `${mock.baseURL}/oauth/certs`,
@@ -1193,3 +1193,232 @@ test('Issue #12: renderButton localizes google, facebook, apple, and uid across 
   });
 });
 
+test('Security: persistTokens clears stale refresh_token and id_token when omitted, while refreshToken retains active token safely', async () => {
+  const { jwk, privatePem } = generateTestRsaKeypair();
+  let refreshPayload = null;
+
+  const mock = await createMockServer({
+    'GET /.well-known/openid-configuration': ({ res }) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          issuer: mock.baseURL,
+          authorization_endpoint: `${mock.baseURL}/oauth/authorize`,
+          token_endpoint: `${mock.baseURL}/oauth/token`,
+          jwks_uri: `${mock.baseURL}/oauth/certs`,
+        })
+      );
+    },
+    'GET /oauth/certs': ({ res }) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ keys: [jwk] }));
+    },
+    'POST /oauth/token': ({ res }) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(refreshPayload));
+    },
+  });
+
+  try {
+    const storage = new MemoryStorageAdapter();
+    const auth = new OneUID({ baseURL: mock.baseURL, clientId: 'shared-device-client' }, storage);
+    const now = Math.floor(Date.now() / 1000);
+
+    const userAAccess = signRs256(
+      privatePem,
+      { alg: 'RS256', kid: jwk.kid },
+      { iss: mock.baseURL, sub: 'user-a', aud: 'shared-device-client', exp: now + 300 }
+    );
+    const userAId = signRs256(
+      privatePem,
+      { alg: 'RS256', kid: jwk.kid },
+      { iss: mock.baseURL, sub: 'user-a', aud: 'shared-device-client', exp: now + 300 }
+    );
+    const userBAccess = signRs256(
+      privatePem,
+      { alg: 'RS256', kid: jwk.kid },
+      { iss: mock.baseURL, sub: 'user-b', aud: 'shared-device-client', exp: now + 300 }
+    );
+    const userBRefreshed = signRs256(
+      privatePem,
+      { alg: 'RS256', kid: jwk.kid },
+      { iss: mock.baseURL, sub: 'user-b', aud: 'shared-device-client', exp: now + 600 }
+    );
+
+    // 1. User A signs in with access_token, refresh_token, and id_token
+    await auth.persistTokens({
+      access_token: userAAccess,
+      refresh_token: 'rt-user-a',
+      id_token: userAId,
+      expires_in: 300,
+    });
+    assert.equal(storage.getItem('oneuid:shared-device-client:access_token'), userAAccess);
+    assert.equal(storage.getItem('oneuid:shared-device-client:refresh_token'), 'rt-user-a');
+    assert.equal(storage.getItem('oneuid:shared-device-client:id_token'), userAId);
+
+    // 2. Failed verification must fail closed without clearing User A's existing session
+    const expiredJwt = signRs256(
+      privatePem,
+      { alg: 'RS256', kid: jwk.kid },
+      { iss: mock.baseURL, sub: 'user-b', aud: 'shared-device-client', exp: now - 30 }
+    );
+    await assert.rejects(
+      () => auth.persistTokens({ access_token: expiredJwt }),
+      (err) => err instanceof AuthError && err.code === 'token_expired'
+    );
+    assert.equal(storage.getItem('oneuid:shared-device-client:refresh_token'), 'rt-user-a');
+    assert.equal(storage.getItem('oneuid:shared-device-client:id_token'), userAId);
+
+    // 3. User B signs in on the same device without refresh_token / id_token -> stale User A tokens MUST be removed
+    await auth.persistTokens({
+      access_token: userBAccess,
+      expires_in: 300,
+    });
+    assert.equal(storage.getItem('oneuid:shared-device-client:access_token'), userBAccess);
+    assert.equal(storage.getItem('oneuid:shared-device-client:refresh_token'), null);
+    assert.equal(storage.getItem('oneuid:shared-device-client:id_token'), null);
+
+    // 4. Empty/whitespace refresh_token and id_token also clear stale stored entries
+    await auth.persistTokens({
+      access_token: userAAccess,
+      refresh_token: 'rt-user-a-2',
+      id_token: userAId,
+      expires_in: 300,
+    });
+    await auth.persistTokens({
+      access_token: userBAccess,
+      refresh_token: '   ',
+      id_token: '',
+      expires_in: 300,
+    });
+    assert.equal(storage.getItem('oneuid:shared-device-client:refresh_token'), null);
+    assert.equal(storage.getItem('oneuid:shared-device-client:id_token'), null);
+
+    // 5. Non-rotating refreshToken() preserves the active refresh token while clearing any stale id_token
+    await auth.persistTokens({
+      access_token: userAAccess,
+      refresh_token: 'rt-user-a-stale',
+      id_token: userAId,
+      expires_in: 300,
+    });
+    refreshPayload = { access_token: userBRefreshed, expires_in: 600 };
+    await auth.refreshToken('rt-user-b-active');
+    assert.equal(storage.getItem('oneuid:shared-device-client:access_token'), userBRefreshed);
+    assert.equal(storage.getItem('oneuid:shared-device-client:refresh_token'), 'rt-user-b-active');
+    assert.equal(storage.getItem('oneuid:shared-device-client:id_token'), null);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('Security: OIDC discover() enforces strict issuer and same-origin endpoint pinning and fails closed', async () => {
+  let discoveryStatus = 200;
+  let discoveryBody = {};
+
+  const mock = await createMockServer({
+    'GET /.well-known/openid-configuration': ({ res }) => {
+      res.writeHead(discoveryStatus, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(discoveryBody));
+    },
+  });
+
+  try {
+    // 1. Mismatched issuer fails closed (no silent fallback, not cached)
+    discoveryStatus = 200;
+    discoveryBody = {
+      issuer: 'https://evil.example.com',
+      authorization_endpoint: `${mock.baseURL}/oauth/authorize`,
+      token_endpoint: `${mock.baseURL}/oauth/token`,
+      jwks_uri: `${mock.baseURL}/oauth/certs`,
+    };
+    const authMismatch = new OneUID({ baseURL: mock.baseURL, clientId: 'pin-client' });
+    await assert.rejects(
+      () => authMismatch.discover(),
+      (err) => err instanceof AuthError && err.code === 'invalid_discovery_issuer'
+    );
+
+    // 2. Missing issuer fails closed
+    discoveryBody = {
+      authorization_endpoint: `${mock.baseURL}/oauth/authorize`,
+      token_endpoint: `${mock.baseURL}/oauth/token`,
+      jwks_uri: `${mock.baseURL}/oauth/certs`,
+    };
+    await assert.rejects(
+      () => authMismatch.discover(),
+      (err) => err instanceof AuthError && err.code === 'invalid_discovery_issuer'
+    );
+
+    // 3. Cross-origin token_endpoint fails closed
+    discoveryBody = {
+      issuer: mock.baseURL,
+      authorization_endpoint: `${mock.baseURL}/oauth/authorize`,
+      token_endpoint: 'https://attacker.example.com/oauth/token',
+      jwks_uri: `${mock.baseURL}/oauth/certs`,
+    };
+    await assert.rejects(
+      () => authMismatch.discover(),
+      (err) => err instanceof AuthError && err.code === 'untrusted_discovery_endpoint'
+    );
+
+    // 4. Cross-origin jwks_uri fails closed
+    discoveryBody = {
+      issuer: mock.baseURL,
+      authorization_endpoint: `${mock.baseURL}/oauth/authorize`,
+      token_endpoint: `${mock.baseURL}/oauth/token`,
+      jwks_uri: 'https://attacker.example.com/.well-known/jwks.json',
+    };
+    await assert.rejects(
+      () => authMismatch.discover(),
+      (err) => err instanceof AuthError && err.code === 'untrusted_discovery_endpoint'
+    );
+
+    // 5. Cross-origin authorization_endpoint, revocation_endpoint, and userinfo_endpoint fail closed
+    for (const field of ['authorization_endpoint', 'revocation_endpoint', 'userinfo_endpoint']) {
+      discoveryBody = {
+        issuer: mock.baseURL,
+        authorization_endpoint: `${mock.baseURL}/oauth/authorize`,
+        token_endpoint: `${mock.baseURL}/oauth/token`,
+        jwks_uri: `${mock.baseURL}/oauth/certs`,
+        [field]: `https://attacker.example.com/${field}`,
+      };
+      await assert.rejects(
+        () => authMismatch.discover(),
+        (err) => err instanceof AuthError && err.code === 'untrusted_discovery_endpoint'
+      );
+    }
+
+    // 6. Embedded credentials in endpoint URL fail closed
+    const parsedMock = new URL(mock.baseURL);
+    discoveryBody = {
+      issuer: mock.baseURL,
+      token_endpoint: `${parsedMock.protocol}//user:pass@${parsedMock.host}/oauth/token`,
+    };
+    await assert.rejects(
+      () => authMismatch.discover(),
+      (err) => err instanceof AuthError && err.code === 'untrusted_discovery_endpoint'
+    );
+
+    // 7. Legitimate same-origin discovery succeeds after previous rejections (confirming errors were not cached)
+    discoveryBody = {
+      issuer: mock.baseURL,
+      authorization_endpoint: `${mock.baseURL}/oauth/authorize`,
+      token_endpoint: `${mock.baseURL}/oauth/token`,
+      jwks_uri: `${mock.baseURL}/.well-known/jwks.json`,
+      revocation_endpoint: `${mock.baseURL}/oauth/revoke`,
+      userinfo_endpoint: `${mock.baseURL}/oauth/userinfo`,
+    };
+    const valid = await authMismatch.discover();
+    assert.equal(valid.issuer, mock.baseURL);
+    assert.equal(valid.jwks_uri, `${mock.baseURL}/.well-known/jwks.json`);
+
+    // 8. 404 on discovery still falls back safely to pinned local endpoints
+    discoveryStatus = 404;
+    discoveryBody = { error: 'not_found' };
+    const authFallback = new OneUID({ baseURL: mock.baseURL, clientId: 'pin-client' });
+    const fallback = await authFallback.discover();
+    assert.equal(fallback.issuer, mock.baseURL);
+    assert.equal(fallback.token_endpoint, `${mock.baseURL}/oauth/token`);
+  } finally {
+    await mock.close();
+  }
+});
