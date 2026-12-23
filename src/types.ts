@@ -7,6 +7,14 @@ export interface TokenResponse {
   id_token?: string;
 }
 
+export type TokenPersistReason = 'login' | 'refresh';
+
+export interface PersistTokensOptions {
+  flow?: 'oidc' | 'first_party';
+  expectedNonce?: string;
+  reason?: TokenPersistReason;
+}
+
 export interface OIDCDiscoveryDocument {
   issuer: string;
   authorization_endpoint: string;

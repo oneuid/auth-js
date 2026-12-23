@@ -1193,9 +1193,10 @@ test('Issue #12: renderButton localizes google, facebook, apple, and uid across 
   });
 });
 
-test('Security: persistTokens clears stale refresh_token and id_token when omitted, while refreshToken retains active token safely', async () => {
+test('Issue #14 (AC1-AC4): persistTokens clears stale tokens on login, preserves tokens on same-subject refresh, and rejects refresh subject mismatch', async () => {
   const { jwk, privatePem } = generateTestRsaKeypair();
   let refreshPayload = null;
+  let tokenEndpointCalls = 0;
 
   const mock = await createMockServer({
     'GET /.well-known/openid-configuration': ({ res }) => {
@@ -1214,6 +1215,7 @@ test('Security: persistTokens clears stale refresh_token and id_token when omitt
       res.end(JSON.stringify({ keys: [jwk] }));
     },
     'POST /oauth/token': ({ res }) => {
+      tokenEndpointCalls += 1;
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(refreshPayload));
     },
@@ -1229,6 +1231,11 @@ test('Security: persistTokens clears stale refresh_token and id_token when omitt
       { alg: 'RS256', kid: jwk.kid },
       { iss: mock.baseURL, sub: 'user-a', aud: 'shared-device-client', exp: now + 300 }
     );
+    const userARefreshed = signRs256(
+      privatePem,
+      { alg: 'RS256', kid: jwk.kid },
+      { iss: mock.baseURL, sub: 'user-a', aud: 'shared-device-client', exp: now + 600 }
+    );
     const userAId = signRs256(
       privatePem,
       { alg: 'RS256', kid: jwk.kid },
@@ -1239,7 +1246,17 @@ test('Security: persistTokens clears stale refresh_token and id_token when omitt
       { alg: 'RS256', kid: jwk.kid },
       { iss: mock.baseURL, sub: 'user-b', aud: 'shared-device-client', exp: now + 300 }
     );
+    const userBExpiring = signRs256(
+      privatePem,
+      { alg: 'RS256', kid: jwk.kid },
+      { iss: mock.baseURL, sub: 'user-b', aud: 'shared-device-client', exp: now + 1 }
+    );
     const userBRefreshed = signRs256(
+      privatePem,
+      { alg: 'RS256', kid: jwk.kid },
+      { iss: mock.baseURL, sub: 'user-b', aud: 'shared-device-client', exp: now + 600 }
+    );
+    const userBId = signRs256(
       privatePem,
       { alg: 'RS256', kid: jwk.kid },
       { iss: mock.baseURL, sub: 'user-b', aud: 'shared-device-client', exp: now + 600 }
@@ -1269,16 +1286,24 @@ test('Security: persistTokens clears stale refresh_token and id_token when omitt
     assert.equal(storage.getItem('oneuid:shared-device-client:refresh_token'), 'rt-user-a');
     assert.equal(storage.getItem('oneuid:shared-device-client:id_token'), userAId);
 
-    // 3. User B signs in on the same device without refresh_token / id_token -> stale User A tokens MUST be removed
-    await auth.persistTokens({
-      access_token: userBAccess,
-      expires_in: 300,
-    });
-    assert.equal(storage.getItem('oneuid:shared-device-client:access_token'), userBAccess);
+    // 3. AC1 & AC2: User B login without refresh_token / id_token clears User A's stale tokens,
+    // ignores any unknown fallbackRefresh property, and getAccessToken() never hits /oauth/token after expiry.
+    await auth.persistTokens(
+      {
+        access_token: userBExpiring,
+        expires_in: 1,
+      },
+      { fallbackRefresh: 'X-refresh' }
+    );
+    assert.equal(storage.getItem('oneuid:shared-device-client:access_token'), userBExpiring);
     assert.equal(storage.getItem('oneuid:shared-device-client:refresh_token'), null);
     assert.equal(storage.getItem('oneuid:shared-device-client:id_token'), null);
 
-    // 4. Empty/whitespace refresh_token and id_token also clear stale stored entries
+    const callsBeforeExpiryCheck = tokenEndpointCalls;
+    assert.equal(await auth.getAccessToken(), null);
+    assert.equal(tokenEndpointCalls, callsBeforeExpiryCheck);
+
+    // 4. Empty/whitespace refresh_token and id_token on login also clear stale stored entries
     await auth.persistTokens({
       access_token: userAAccess,
       refresh_token: 'rt-user-a-2',
@@ -1294,17 +1319,77 @@ test('Security: persistTokens clears stale refresh_token and id_token when omitt
     assert.equal(storage.getItem('oneuid:shared-device-client:refresh_token'), null);
     assert.equal(storage.getItem('oneuid:shared-device-client:id_token'), null);
 
-    // 5. Non-rotating refreshToken() preserves the active refresh token while clearing any stale id_token
+    // 5. AC3: Same-subject non-rotating refreshToken() preserves both refresh_token and id_token when omitted
     await auth.persistTokens({
       access_token: userAAccess,
-      refresh_token: 'rt-user-a-stale',
+      refresh_token: 'rt-user-a-active',
       id_token: userAId,
       expires_in: 300,
     });
-    refreshPayload = { access_token: userBRefreshed, expires_in: 600 };
-    await auth.refreshToken('rt-user-b-active');
-    assert.equal(storage.getItem('oneuid:shared-device-client:access_token'), userBRefreshed);
-    assert.equal(storage.getItem('oneuid:shared-device-client:refresh_token'), 'rt-user-b-active');
+    refreshPayload = { access_token: userARefreshed, expires_in: 600 };
+    await auth.refreshToken('rt-user-a-active');
+    assert.equal(storage.getItem('oneuid:shared-device-client:access_token'), userARefreshed);
+    assert.equal(storage.getItem('oneuid:shared-device-client:refresh_token'), 'rt-user-a-active');
+    assert.equal(storage.getItem('oneuid:shared-device-client:id_token'), userAId);
+
+    // 6. AC4 (id_token mismatch): Refresh whose new id_token has a different sub clears the session and throws session_subject_mismatch
+    refreshPayload = {
+      access_token: userBRefreshed,
+      refresh_token: 'rt-user-b',
+      id_token: userBId,
+      expires_in: 600,
+    };
+    await assert.rejects(
+      () => auth.refreshToken('rt-user-a-active'),
+      (err) => err instanceof AuthError && err.code === 'session_subject_mismatch'
+    );
+    assert.equal(storage.getItem('oneuid:shared-device-client:access_token'), null);
+    assert.equal(storage.getItem('oneuid:shared-device-client:refresh_token'), null);
+    assert.equal(storage.getItem('oneuid:shared-device-client:id_token'), null);
+    assert.equal(storage.getItem('oneuid:shared-device-client:expires_at'), null);
+
+    // 7. AC4 (JWT access_token mismatch when id_token omitted): clears the session and throws session_subject_mismatch
+    await auth.persistTokens({
+      access_token: userAAccess,
+      refresh_token: 'rt-user-a-active',
+      id_token: userAId,
+      expires_in: 300,
+    });
+    refreshPayload = {
+      access_token: userBRefreshed,
+      refresh_token: 'rt-user-b',
+      expires_in: 600,
+    };
+    await assert.rejects(
+      () => auth.refreshToken('rt-user-a-active'),
+      (err) => err instanceof AuthError && err.code === 'session_subject_mismatch'
+    );
+    assert.equal(storage.getItem('oneuid:shared-device-client:access_token'), null);
+    assert.equal(storage.getItem('oneuid:shared-device-client:refresh_token'), null);
+    assert.equal(storage.getItem('oneuid:shared-device-client:id_token'), null);
+    assert.equal(storage.getItem('oneuid:shared-device-client:expires_at'), null);
+
+    // 8. AC4 via getAccessToken() auto-refresh: subject mismatch clears session and returns null
+    const userANearExpiry = signRs256(
+      privatePem,
+      { alg: 'RS256', kid: jwk.kid },
+      { iss: mock.baseURL, sub: 'user-a', aud: 'shared-device-client', exp: now + 5 }
+    );
+    await auth.persistTokens({
+      access_token: userANearExpiry,
+      refresh_token: 'rt-user-a-active',
+      id_token: userAId,
+      expires_in: 5,
+    });
+    refreshPayload = {
+      access_token: userBRefreshed,
+      refresh_token: 'rt-user-b',
+      id_token: userBId,
+      expires_in: 600,
+    };
+    assert.equal(await auth.getAccessToken(), null);
+    assert.equal(storage.getItem('oneuid:shared-device-client:access_token'), null);
+    assert.equal(storage.getItem('oneuid:shared-device-client:refresh_token'), null);
     assert.equal(storage.getItem('oneuid:shared-device-client:id_token'), null);
   } finally {
     await mock.close();

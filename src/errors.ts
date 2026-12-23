@@ -24,6 +24,7 @@ export type AuthErrorCode =
   | 'access_denied'
   | 'state_mismatch'
   | 'state_expired'
+  | 'session_subject_mismatch'
   | 'invalid_callback'
   | 'oauth_error'
   | 'two_factor_required'
@@ -235,7 +236,12 @@ export function getAuthErrorMessage(
   if (normalized === 'state_expired' || normalized === 'challenge_expired' || normalized === 'token_expired' || normalized === 'timeout') {
     return { message: AUTH_ERROR_MESSAGES.expired[lang], retryLabel, action: 'reauth' };
   }
-  if (normalized === 'state_mismatch' || normalized === 'invalid_callback' || normalized === 'invalid_jwt_nonce') {
+  if (
+    normalized === 'state_mismatch' ||
+    normalized === 'invalid_callback' ||
+    normalized === 'invalid_jwt_nonce' ||
+    normalized === 'session_subject_mismatch'
+  ) {
     return { message: AUTH_ERROR_MESSAGES.invalid_state[lang], retryLabel, action: 'reauth' };
   }
   if (normalized === 'two_factor_required') {

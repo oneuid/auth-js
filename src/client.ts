@@ -8,6 +8,7 @@ import {
   DeviceVaultKey,
   IdentifyResponse,
   OIDCDiscoveryDocument,
+  PersistTokensOptions,
   RegisterResponse,
   StorageAdapter,
   TokenResponse,
@@ -1088,7 +1089,7 @@ export class OneUID {
     }
 
     const data: TokenResponse = await response.json();
-    await this.persistTokens(data, { flow: 'oidc', fallbackRefresh: refreshToken });
+    await this.persistTokensInternal(data, { flow: 'oidc', reason: 'refresh' }, refreshToken);
     return data;
   }
 
@@ -1256,37 +1257,60 @@ export class OneUID {
     return token;
   }
 
+  private extractJwtSubject(token: string | null | undefined): string | null {
+    if (!token || typeof token !== 'string' || !isJwtShape(token)) {
+      return null;
+    }
+    try {
+      const { payload } = parseJwtUnverified(token);
+      return typeof payload.sub === 'string' && payload.sub.trim() ? payload.sub : null;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Verifies JWT signatures & claims (iss, aud, exp, nbf, nonce, asymmetric alg) against JWKS
    * before persisting tokens to the configured StorageAdapter.
-   * Explicitly removes stale refresh_token and id_token entries whenever omitted from the
-   * new token payload to prevent cross-account token retention on shared devices.
+   * On login (`reason: 'login'`, default), explicitly removes stale refresh_token and id_token entries
+   * whenever omitted from the new token payload to prevent cross-account token retention on shared devices.
+   * On refresh (`reason: 'refresh'`), preserves existing refresh_token and id_token when omitted and
+   * enforces subject (`sub`) continuity, clearing the session and throwing `session_subject_mismatch` on mismatch.
    */
-  public async persistTokens(
+  public async persistTokens(data: TokenResponse, options: PersistTokensOptions = {}): Promise<void> {
+    await this.persistTokensInternal(data, options);
+  }
+
+  private async persistTokensInternal(
     data: TokenResponse,
-    options: { flow?: 'oidc' | 'first_party'; expectedNonce?: string; fallbackRefresh?: string } = {}
+    options: PersistTokensOptions = {},
+    internalFallbackRefresh?: string
   ): Promise<void> {
     if (!isTokenResponseObject(data)) {
       throw new AuthError('invalid_token_response', 'Token response is missing a valid access_token.');
     }
 
+    const reason = options.reason === 'refresh' ? 'refresh' : 'login';
     const discovery = await this.discover();
     const expectedIssuers = this.getExpectedIssuers(discovery, options.flow || 'oidc');
 
     let verifiedAccessExp: number | undefined;
     let verifiedIdExp: number | undefined;
+    let verifiedIdSub: string | null = null;
+    let verifiedAccessSub: string | null = null;
 
-    const idToken = typeof data.id_token === 'string' && data.id_token.trim() ? data.id_token : null;
-    const refresh =
-      (typeof data.refresh_token === 'string' && data.refresh_token.trim() ? data.refresh_token : null) ||
-      (typeof options.fallbackRefresh === 'string' && options.fallbackRefresh.trim() ? options.fallbackRefresh : null);
+    const incomingIdToken = typeof data.id_token === 'string' && data.id_token.trim() ? data.id_token : null;
+    const incomingRefresh =
+      typeof data.refresh_token === 'string' && data.refresh_token.trim() ? data.refresh_token : null;
+    const fallbackRefresh =
+      typeof internalFallbackRefresh === 'string' && internalFallbackRefresh.trim() ? internalFallbackRefresh : null;
 
-    if (options.expectedNonce && !idToken) {
+    if (options.expectedNonce && !incomingIdToken) {
       throw new AuthError('missing_id_token', 'ID token is required to verify authorization nonce.');
     }
 
-    if (idToken) {
-      const idClaims = await verifyJwt(idToken, this.jwksCache, {
+    if (incomingIdToken) {
+      const idClaims = await verifyJwt(incomingIdToken, this.jwksCache, {
         jwksUri: discovery.jwks_uri,
         expectedIssuers,
         expectedAudience: this.config.clientId,
@@ -1295,6 +1319,9 @@ export class OneUID {
       });
       if (typeof idClaims.exp === 'number') {
         verifiedIdExp = idClaims.exp;
+      }
+      if (typeof idClaims.sub === 'string' && idClaims.sub.trim()) {
+        verifiedIdSub = idClaims.sub;
       }
     }
 
@@ -1308,7 +1335,47 @@ export class OneUID {
       if (typeof accessClaims.exp === 'number') {
         verifiedAccessExp = accessClaims.exp;
       }
+      if (typeof accessClaims.sub === 'string' && accessClaims.sub.trim()) {
+        verifiedAccessSub = accessClaims.sub;
+      }
     }
+
+    let storedIdToken: string | null = null;
+    let storedRefreshToken: string | null = null;
+
+    if (reason === 'refresh') {
+      const [existingId, existingAccess, existingRefresh] = await Promise.all([
+        this.storage.getItem(this.ID_TOKEN_KEY),
+        this.storage.getItem(this.TOKEN_KEY),
+        this.storage.getItem(this.REFRESH_KEY),
+      ]);
+      storedIdToken = typeof existingId === 'string' && existingId.trim() ? existingId : null;
+      storedRefreshToken = typeof existingRefresh === 'string' && existingRefresh.trim() ? existingRefresh : null;
+
+      const previousSub = this.extractJwtSubject(storedIdToken) || this.extractJwtSubject(existingAccess);
+      if (previousSub) {
+        if (
+          (verifiedIdSub && verifiedIdSub !== previousSub) ||
+          (verifiedAccessSub && verifiedAccessSub !== previousSub)
+        ) {
+          await this.clearTokens();
+          throw new AuthError(
+            'session_subject_mismatch',
+            'Refreshed token subject does not match the active session.'
+          );
+        }
+      } else if (verifiedIdSub && verifiedAccessSub && verifiedIdSub !== verifiedAccessSub) {
+        await this.clearTokens();
+        throw new AuthError(
+          'session_subject_mismatch',
+          'Refreshed ID token and access token subjects do not match.'
+        );
+      }
+    }
+
+    const refresh =
+      reason === 'refresh' ? incomingRefresh || fallbackRefresh || storedRefreshToken : incomingRefresh;
+    const idToken = reason === 'refresh' ? incomingIdToken || storedIdToken : incomingIdToken;
 
     const nowSec = Math.floor(Date.now() / 1000);
     const expiresAt =
