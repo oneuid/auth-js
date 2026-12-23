@@ -19,6 +19,7 @@
 ## Release log
 
 ### Version 0.1.33 - 2026-12-23
+- **[UPDATED]** Replaced retired legal entity references and retired tax ID with The Daily Travel Co., Ltd. (`0401835599`) across agent rules (`#15`).
 
 - **[SECURITY]** Clear stale refresh and id tokens on new login in `persistTokens` (`reason?: 'login' | 'refresh'`), preserve `id_token` on same-subject refresh when omitted, enforce `sub` continuity during refresh (`clearTokens()` + `AuthError('session_subject_mismatch')`), and remove public `fallbackRefresh` (`oneuid/auth-js#14`).
 - **[ADDED]** Exported `TokenPersistReason` and `PersistTokensOptions` in `src/types.ts`, added `'session_subject_mismatch'` to `AuthErrorCode` and `getAuthErrorMessage()` in `src/errors.ts`, and added AC4 subject-mismatch and token-preservation regression tests in `tests/auth-sdk.test.mjs` (`oneuid/auth-js#14`).

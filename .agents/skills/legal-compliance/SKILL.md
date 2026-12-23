@@ -76,7 +76,7 @@ Top-tier enterprise legal documents (Stripe, Apple, Linear, Vercel) never use me
    - Every AI-assisted order, quote inquiry, booking, or email ingestion triggers a dual-modality alert (880Hz chime and visual notification banner) on the Merchant dashboard specifically so the Merchant and its staff can **audit, reconcile, and confirm** all items, quantities, custom specifications, allergen requirements, prices, taxes, and customer details prior to preparation, dispatch, or settlement.
    - The Merchant is the **sole final decision-maker** and bears **100% ultimate responsibility** for every order, quote, and customer interaction.
 4. **Complete Platform Exemption in All Circumstances**:
-   - Under no circumstances and under no legal theory (whether in contract, tort, negligence, strict liability, or otherwise) shall the platform (`TRIP EXPRESS VIETNAM COMPANY LIMITED` / `CÔNG TY TNHH TRIP EXPRESS VIỆT NAM`) be liable for any errors, omissions, or hallucinations produced by AI during consultation or order placement, or for the Merchant's failure to audit and reconcile orders with the customer prior to fulfillment.
+   - Under no circumstances and under no legal theory (whether in contract, tort, negligence, strict liability, or otherwise) shall the platform (`THE DAILY TRAVEL COMPANY LIMITED` / `CÔNG TY TNHH THE DAILY TRAVEL`) be liable for any errors, omissions, or hallucinations produced by AI during consultation or order placement, or for the Merchant's failure to audit and reconcile orders with the customer prior to fulfillment.
 
 ---
 
@@ -112,6 +112,6 @@ Every ecosystem property (`getding.io`, `trip.express`, `uid.one`, `shan`) MUST 
 1. **14-Locale Synchronization**:
    - Synchronize all legal qualifiers and policy updates across all **14 international locales**: `ar`, `de`, `en`, `es`, `fr`, `it`, `ja`, `ko`, `pt`, `ru`, `th`, `vi`, `zh-hans`, `zh-hant`.
 2. **Language-Matched Corporate Entity Naming (No Parenthetical Bilingual Mixing)**:
-   - **Vietnamese (`vi`)**: Always use the official Vietnamese legal name **`CÔNG TY TNHH TRIP EXPRESS VIỆT NAM`** (Mã số thuế: `0402217820`, Địa chỉ: `210 Điệp Minh Châu, Thành phố Đà Nẵng, Việt Nam`).
-   - **English (`en`) and All Other Locales**: Always use the official English legal name **`TRIP EXPRESS VIETNAM COMPANY LIMITED`** (Tax ID: `0402217820`, Headquarters: `210 Diep Minh Chau, Da Nang City, Vietnam`).
-   - **STRICTLY FORBIDDEN**: **NEVER** combine both names in parentheses such as `TRIP EXPRESS VIETNAM COMPANY LIMITED (CÔNG TY TNHH TRIP EXPRESS VIỆT NAM)`.
+   - **Vietnamese (`vi`)**: Always use the official Vietnamese legal name **`CÔNG TY TNHH THE DAILY TRAVEL`** (Mã số thuế: `0401835599`, Địa chỉ: `210 Điệp Minh Châu, Thành phố Đà Nẵng, Việt Nam`).
+   - **English (`en`) and All Other Locales**: Always use the official English legal name **`THE DAILY TRAVEL COMPANY LIMITED`** (Tax ID: `0401835599`, Headquarters: `210 Diep Minh Chau, Da Nang City, Vietnam`).
+   - **STRICTLY FORBIDDEN**: **NEVER** combine both names in parentheses such as `THE DAILY TRAVEL COMPANY LIMITED (CÔNG TY TNHH THE DAILY TRAVEL)`.
